@@ -668,6 +668,25 @@ static __always_inline int ringbuf_full(struct __sk_buff *skb)
     return CERB_PASS;
 }
 
+// Copies up to L7_PAYLOAD_SIZE bytes of payload into dst and returns how many.
+// bpf_skb_load_bytes also reads data held outside the linear part of the skb,
+// which data/data_end cannot reach. off is a plain number: computing it from
+// packet pointers lets some clang versions emit 32-bit pointer arithmetic,
+// which the verifier rejects.
+static __always_inline __u32 copy_payload(struct __sk_buff *skb, __u32 off, __u8 *dst, __u32 size)
+{
+    // The headers may claim more than this packet holds (a first IP fragment).
+    __u32 have = skb->len;
+    if (size == 0 || off >= have) return 0;
+    if (size > have - off) size = have - off;
+    if (size > L7_PAYLOAD_SIZE) size = L7_PAYLOAD_SIZE;
+    // Mask so the verifier can see the length is 1..128, never 0.
+    __u32 len = size - 1;
+    asm volatile("%0 &= 127" : "+r"(len));
+    if (bpf_skb_load_bytes(skb, off, dst, len + 1) != 0) return 0;
+    return len + 1;
+}
+
 // Helper to check if payload looks like HTTP
 static __always_inline int is_http_request(__u8 *payload, void *data_end)
 {
@@ -841,7 +860,6 @@ static __always_inline int handle_tcp(struct __sk_buff *skb, struct ethhdr *eth,
     __builtin_memset(e->arp_tha, 0, 6);
 
     // Copy first 128 bytes of TCP payload (if present)
-    __u8 *payload = (__u8 *)tcph + (tcph->doff * 4);
     __builtin_memset(e->l7_payload, 0, L7_PAYLOAD_SIZE);
     // From the IP header, not data_end, so Ethernet padding is not counted.
     __u32 ip_len = bpf_ntohs(iph->tot_len);
@@ -849,35 +867,22 @@ static __always_inline int handle_tcp(struct __sk_buff *skb, struct ethhdr *eth,
     e->tcp_seq = bpf_ntohl(tcph->seq);
     e->payload_len = ip_len > hdr_len ? ip_len - hdr_len : 0;
     
-    if ((void *)payload < data_end) {
-        __u64 size = (__u64)data_end - (__u64)payload;
-        if (size > 0) {
-            if (size > L7_PAYLOAD_SIZE) size = L7_PAYLOAD_SIZE;
-            
-            #pragma unroll
-            for (int i = 0; i < L7_PAYLOAD_SIZE; i++) {
-                if (i < size && (void *)(payload + i) < data_end) {
-                    e->l7_payload[i] = payload[i];
-                } else {
-                    break;
-                }
-            }
+    __u32 copied = copy_payload(skb, sizeof(*eth) + hdr_len, e->l7_payload,
+                                ip_len ? e->payload_len : L7_PAYLOAD_SIZE); // 0: BIG TCP
+    if (copied) {
+        __u8 *copy = e->l7_payload;
+        void *end = copy + L7_PAYLOAD_SIZE;
 
-            // Detect HTTP on port 80 or 8080 
-            if (dst_port == HTTP_PORT || dst_port == HTTP_ALT_PORT || 
-                src_port == HTTP_PORT || src_port == HTTP_ALT_PORT) {
-                if (is_http_request(payload, data_end)) {
-                    e->event_type = EVENT_TYPE_HTTP;
-                }
-            }
-            
-            // Detect TLS on port 443 or 8443
-            if (dst_port == HTTPS_PORT || dst_port == HTTPS_ALT_PORT ||
-                src_port == HTTPS_PORT || src_port == HTTPS_ALT_PORT) {
-                if (is_tls_handshake(payload, data_end)) {
-                    e->event_type = EVENT_TYPE_TLS;
-                }
-            }
+        // Detect HTTP on port 80 or 8080
+        if (dst_port == HTTP_PORT || dst_port == HTTP_ALT_PORT ||
+            src_port == HTTP_PORT || src_port == HTTP_ALT_PORT) {
+            if (is_http_request(copy, end)) e->event_type = EVENT_TYPE_HTTP;
+        }
+
+        // Detect TLS on port 443 or 8443
+        if (dst_port == HTTPS_PORT || dst_port == HTTPS_ALT_PORT ||
+            src_port == HTTPS_PORT || src_port == HTTPS_ALT_PORT) {
+            if (copied >= 6 && is_tls_handshake(copy, end)) e->event_type = EVENT_TYPE_TLS;
         }
     }
 
@@ -925,26 +930,16 @@ static __always_inline int handle_udp(struct __sk_buff *skb, struct ethhdr *eth,
     __builtin_memset(e->arp_tha, 0, 6);
 
     // Copy first 128 bytes of UDP payload (DNS, etc.)
-    __u8 *payload = (__u8 *)(udph + 1);
     __builtin_memset(e->l7_payload, 0, L7_PAYLOAD_SIZE);
     e->tcp_seq = 0;
     e->payload_len = 0;
     
-    if ((void *)payload < data_end) {
-        __u64 size = (__u64)data_end - (__u64)payload;
-        if (size > 0) {
-            if (size > L7_PAYLOAD_SIZE) size = L7_PAYLOAD_SIZE;
-            
-            #pragma unroll
-            for (int i = 0; i < L7_PAYLOAD_SIZE; i++) {
-                if (i < size && (void *)(payload + i) < data_end) {
-                    e->l7_payload[i] = payload[i];
-                } else {
-                    break;
-                }
-            }
-        }
-    }
+    // From the UDP header, not data_end, which stops at the linear part.
+    __u32 udp_len = bpf_ntohs(udph->len);
+    // Linux accepts a zero length over IPv6 (jumbogram rule), so a length below
+    // the header size must not hide the payload: copy what the packet holds.
+    copy_payload(skb, sizeof(*eth) + iph->ihl * 4 + sizeof(*udph), e->l7_payload,
+                 udp_len >= sizeof(*udph) ? udp_len - sizeof(*udph) : L7_PAYLOAD_SIZE);
 
     bpf_ringbuf_submit(e, 0);
     return CERB_PASS;
@@ -1020,29 +1015,30 @@ static __always_inline int handle_tcp6(struct __sk_buff *skb, struct ethhdr *eth
     e->icmp_code = 0;
     __builtin_memset(e->arp_sha, 0, 6);
     __builtin_memset(e->arp_tha, 0, 6);
-    __u8 *payload = (__u8 *)tcph + (tcph->doff * 4);
     __builtin_memset(e->l7_payload, 0, L7_PAYLOAD_SIZE);
     __u32 ip_len = bpf_ntohs(ip6h->payload_len);
     __u32 hdr_len = tcph->doff * 4;
     e->tcp_seq = bpf_ntohl(tcph->seq);
     e->payload_len = ip_len > hdr_len ? ip_len - hdr_len : 0;
-    if ((void *)payload < data_end) {
-        __u64 size = (__u64)data_end - (__u64)payload;
-        if (size > 0) {
-            if (size > L7_PAYLOAD_SIZE) size = L7_PAYLOAD_SIZE;
-            #pragma unroll
-            for (int i = 0; i < L7_PAYLOAD_SIZE; i++) {
-                if (i < size && (void *)(payload + i) < data_end) e->l7_payload[i] = payload[i];
-                else break;
-            }
-            if (dst_port == HTTP_PORT || dst_port == HTTP_ALT_PORT || src_port == HTTP_PORT || src_port == HTTP_ALT_PORT) {
-                if (is_http_request(payload, data_end)) e->event_type = EVENT_TYPE_HTTP;
-            }
-            if (dst_port == HTTPS_PORT || dst_port == HTTPS_ALT_PORT || src_port == HTTPS_PORT || src_port == HTTPS_ALT_PORT) {
-                if (is_tls_handshake(payload, data_end)) e->event_type = EVENT_TYPE_TLS;
-            }
+    __u32 copied = copy_payload(skb, sizeof(*eth) + sizeof(*ip6h) + hdr_len, e->l7_payload,
+                                ip_len ? e->payload_len : L7_PAYLOAD_SIZE); // 0: BIG TCP
+    if (copied) {
+        __u8 *copy = e->l7_payload;
+        void *end = copy + L7_PAYLOAD_SIZE;
+
+        // Detect HTTP on port 80 or 8080
+        if (dst_port == HTTP_PORT || dst_port == HTTP_ALT_PORT ||
+            src_port == HTTP_PORT || src_port == HTTP_ALT_PORT) {
+            if (is_http_request(copy, end)) e->event_type = EVENT_TYPE_HTTP;
+        }
+
+        // Detect TLS on port 443 or 8443
+        if (dst_port == HTTPS_PORT || dst_port == HTTPS_ALT_PORT ||
+            src_port == HTTPS_PORT || src_port == HTTPS_ALT_PORT) {
+            if (copied >= 6 && is_tls_handshake(copy, end)) e->event_type = EVENT_TYPE_TLS;
         }
     }
+
     bpf_ringbuf_submit(e, 0);
     return CERB_PASS;
 }
@@ -1078,18 +1074,13 @@ static __always_inline int handle_udp6(struct __sk_buff *skb, struct ethhdr *eth
     __builtin_memset(e->l7_payload, 0, L7_PAYLOAD_SIZE);
     e->tcp_seq = 0;
     e->payload_len = 0;
-    __u8 *payload = (__u8 *)(udph + 1);
-    if ((void *)payload < data_end) {
-        __u64 size = (__u64)data_end - (__u64)payload;
-        if (size > 0) {
-            if (size > 32) size = 32;
-            #pragma unroll
-            for (int i = 0; i < 32; i++) {
-                if (i < size && (void *)(payload + i) < data_end) e->l7_payload[i] = payload[i];
-                else break;
-            }
-        }
-    }
+    // From the UDP header, not data_end, which stops at the linear part.
+    __u32 udp_len = bpf_ntohs(udph->len);
+    // Linux accepts a zero length over IPv6 (jumbogram rule), so a length below
+    // the header size must not hide the payload: copy what the packet holds.
+    copy_payload(skb, sizeof(*eth) + sizeof(*ip6h) + sizeof(*udph), e->l7_payload,
+                 udp_len >= sizeof(*udph) ? udp_len - sizeof(*udph) : L7_PAYLOAD_SIZE);
+
     bpf_ringbuf_submit(e, 0);
     return CERB_PASS;
 }
